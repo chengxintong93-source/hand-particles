@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 粒子交互系统 - Safari 优化版</title>
+    <style>
+        :root { --accent: #00f2ff; --panel-bg: rgba(0, 0, 0, 0.75); }
+        body { margin: 0; overflow: hidden; background: #000; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: white; }
+
+        /* UI 交互层级修复 */
+        #ui-layer { position: absolute; inset: 0; pointer-events: none; z-index: 100; }
+        .panel { pointer-events: auto !important; background: var(--panel-bg); backdrop-filter: blur(15px); -webkit-backdrop-filter: blur(15px); border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 20px; }
+
+        /* 控件样式 */
+        #left-ctrl { position: absolute; left: 20px; top: 20px; width: 220px; }
+        .ctrl-group { margin-bottom: 15px; }
+        label { display: block; font-size: 11px; margin-bottom: 8px; color: #aaa; text-transform: uppercase; letter-spacing: 1px; }
+        input[type="range"] { width: 100%; cursor: pointer; }
+
+        /* 预设按钮 - 关键点击区域 */
+        #presets { position: absolute; right: 20px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 12px; }
+        .btn { 
+            pointer-events: auto !important; /* 强制 Safari 响应点击 */
+            background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); color: #fff; 
+            padding: 14px 24px; cursor: pointer; transition: all 0.2s ease; 
+            border-radius: 8px; text-align: center; font-weight: 600; min-width: 140px;
+            -webkit-user-select: none; user-select: none;
+        }
+        .btn:active { transform: scale(0.95); background: var(--accent); color: #000; }
+        .btn.active { background: var(--accent); color: #000; border-color: var(--accent); box-shadow: 0 0 15px var(--accent); }
+
+        /* 摄像头视窗 */
+        #video-container { position: absolute; left: 20px; bottom: 20px; width: 240px; height: 180px; 
+                           border-radius: 12px; border: 2px solid var(--accent); overflow: hidden; 
+                           background: #111; z-index: 101; pointer-events: auto; }
+        #input-video { width: 100%; height: 100%; object-fit: cover; transform: rotateY(180deg); }
+
+        #fs-btn { position: absolute; right: 20px; bottom: 20px; width: 50px; height: 50px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+
+        #loading-screen { position: fixed; inset: 0; background: #000; display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 2000; }
+        .spinner { width: 40px; height: 40px; border: 4px solid #333; border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; margin-bottom: 15px; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <div id="loading-screen">
+        <div class="spinner"></div>
+        <div>初始化 AI 视觉资源...</div>
+        <div style="font-size: 12px; color: #666; margin-top: 10px;">首次运行可能需要较长时间加载模型</div>
+    </div>
+
+    <div id="ui-layer">
+        <div id="left-ctrl" class="panel">
+            <div class="ctrl-group">
+                <label>粒子密度</label>
+                <input type="range" id="density-slider" min="1000" max="25000" value="10000">
+            </div>
+            <div class="ctrl-group">
+                <label>基础颜色</label>
+                <input type="color" id="color-picker" value="#00f2ff">
+            </div>
+        </div>
+
+        <div id="presets">
+            <div class="btn active" data-type="nebula">星云 Nebula</div>
+            <div class="btn" data-type="fireworks">烟花 Fireworks</div>
+            <div class="btn" data-type="saturn">土星 Saturn</div>
+            <div class="btn" data-type="flower">花朵 Flower</div>
+        </div>
+
+        <div id="video-container">
+            <video id="input-video" playsinline muted autocomplete="off"></video>
+        </div>
+
+        <div id="fs-btn" class="panel">⛶</div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        let scene, camera, renderer, composer, mainParticles, bgParticles;
+        let currentPreset = 'nebula';
+        let handScale = 1.0, handRot = { x: 0, y: 0 };
+        const videoElement = document.getElementById('input-video');
+
+        // --- 初始化 MediaPipe ---
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
+        });
+
+        hands.onResults((results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const lm = results.multiHandLandmarks[0];
+                const dist = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y);
+                handScale = THREE.MathUtils.lerp(handScale, dist * 4, 0.1);
+                handRot.y = (lm[0].x - 0.5) * 4;
+                handRot.x = (lm[0].y - 0.5) * 4;
+            }
+        });
+
+        // 启动摄像头
+        const cam = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 640, height: 480
+        });
+
+        // --- Three.js 核心 ---
+        function initEngine() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 6;
+
+            renderer = new THREE.WebGLRenderer({ antialias: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.body.appendChild(renderer.domElement);
+
+            const composer_obj = new EffectComposer(renderer);
+            composer_obj.addPass(new RenderPass(scene, camera));
+            const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            composer_obj.addPass(bloom);
+            composer = composer_obj;
+
+            createBackground();
+            createModel();
+            
+            // Safari 兼容性：用户点击后启动摄像头和渲染
+            window.addEventListener('click', () => {
+                videoElement.play();
+                document.getElementById('loading-screen').style.opacity = '0';
+                setTimeout(() => document.getElementById('loading-screen').remove(), 500);
+            }, { once: true });
+
+            cam.start();
+        }
+
+        function createBackground() {
+            const geo = new THREE.BufferGeometry();
+            const pos = [];
+            for(let i=0; i<5000; i++) pos.push((Math.random()-0.5)*150, (Math.random()-0.5)*150, (Math.random()-0.5)*150);
+            geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+            bgParticles = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.05, color: 0x444444 }));
+            scene.add(bgParticles);
+        }
+
+        function createModel() {
+            if(mainParticles) { scene.remove(mainParticles); mainParticles.geometry.dispose(); }
+            const count = parseInt(document.getElementById('density-slider').value);
+            const geo = new THREE.BufferGeometry();
+            const pos = [];
+            for(let i=0; i<count; i++) {
+                let x,y,z;
+                if(currentPreset === 'nebula') { x=(Math.random()-0.5)*5; y=(Math.random()-0.5)*2; z=(Math.random()-0.5)*5; }
+                else if(currentPreset === 'fireworks') { const r=Math.random()*3; const t=Math.random()*Math.PI*2; const p=Math.random()*Math.PI; x=r*Math.sin(p)*Math.cos(t); y=r*Math.sin(p)*Math.sin(t); z=r*Math.cos(p); }
+                else if(currentPreset === 'saturn') { if(Math.random()>0.5){const r=3+Math.random(); const a=Math.random()*Math.PI*2; x=Math.cos(a)*r; y=(Math.random()-0.5)*0.2; z=Math.sin(a)*r;} else { const r=1.5; const a=Math.random()*Math.PI*2; const b=Math.random()*Math.PI; x=r*Math.sin(b)*Math.cos(a); y=r*Math.sin(b)*Math.sin(a); z=r*Math.cos(b); } }
+                else { const t=Math.random()*Math.PI*2; const r=Math.sin(4*t)*2.5; x=Math.cos(t)*r; y=Math.sin(t)*r; z=(Math.random()-0.5); }
+                pos.push(x,y,z);
+            }
+            geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+            mainParticles = new THREE.Points(geo, new THREE.PointsMaterial({
+                size: 0.04, color: document.getElementById('color-picker').value,
+                transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+            }));
+            scene.add(mainParticles);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if(mainParticles) {
+                mainParticles.scale.lerp(new THREE.Vector3(Math.max(0.1, handScale), Math.max(0.1, handScale), Math.max(0.1, handScale)), 0.1);
+                mainParticles.rotation.y += (handRot.y - mainParticles.rotation.y) * 0.05 + 0.005;
+                mainParticles.rotation.x += (handRot.x - mainParticles.rotation.x) * 0.05;
+                
+                // 色相变换
+                const hue = (mainParticles.rotation.y * 0.1) % 1;
+                const c = new THREE.Color(document.getElementById('color-picker').value);
+                const hsl = {}; c.getHSL(hsl);
+                mainParticles.material.color.setHSL((hsl.h + hue) % 1, hsl.s, hsl.l);
+            }
+            if(bgParticles) bgParticles.rotation.y += 0.0002;
+            if(composer) composer.render();
+        }
+
+        // --- UI 事件绑定 (专门为 Safari 优化) ---
+        document.querySelectorAll('.btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                currentPreset = btn.getAttribute('data-type');
+                document.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                createModel();
+            });
+        });
+
+        document.getElementById('density-slider').addEventListener('change', createModel);
+        document.getElementById('fs-btn').addEventListener('click', () => {
+            if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+            else document.exitFullscreen();
+        });
+
+        initEngine();
+        animate();
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
